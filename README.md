@@ -29,9 +29,11 @@
 ├── rewrite/
 │   ├── jmcomic3_adblock.conf              # JMComic3 API 去广告（QX rewrite_remote 远程订阅格式）
 │   ├── jmcomic3_adblock.local.conf        # JMComic3 API 去广告（QX 本地粘贴调试格式）
+│   ├── jmcomic3_checkin.conf              # JMComic3 自动签到凭证捕获（QX rewrite_remote）
 │   └── jmcomic_web_adblock.conf           # 可选独立模块：18comic 网页版 / iOS WebClip 去广告（rewrite_remote）
 └── scripts/
     ├── jmcomic3_adblock.js                # 核心 JMComic3 API 去广告脚本（零外部依赖，JSC 兼容）
+    ├── jmcomic3_checkin.js                # JMComic3 自动签到 + 自动补签 + 全勤奖励脚本（双模式单文件）
     └── jmcomic_web_adblock.js             # 配套 HTML 内联 CSS 净化脚本（18comic 网页版 & JM3 首页 250px 留白）
 ```
 
@@ -73,9 +75,31 @@ JMComic3（Android Capacitor 与 iOS Safari WebClip/PWA）均无自定义 SSL Pi
 ```ini
 [rewrite_remote]
 https://raw.githubusercontent.com/Knicocin/jmcomic3-qx/main/rewrite/jmcomic3_adblock.conf, tag=JMComic3去广告, update-interval=86400, opt-parser=false, enabled=true
-# 可选：若同时使用 Safari 网页版或官方 iOS WebClip 访问 18comic 网页镜像，可再启用下方模块
-https://raw.githubusercontent.com/Knicocin/jmcomic3-qx/main/rewrite/jmcomic_web_adblock.conf, tag=18comic网页去广告, update-interval=86400, opt-parser=false, enabled=true
+https://raw.githubusercontent.com/Knicocin/jmcomic3-qx/main/rewrite/jmcomic3_checkin.conf, tag=JMComic3签到抓参, update-interval=86400, opt-parser=false, enabled=true
+# 可选：仅当使用 Safari 直接访问传统 18comic 网页版时再启用下方模块
+# https://raw.githubusercontent.com/Knicocin/jmcomic3-qx/main/rewrite/jmcomic_web_adblock.conf, tag=18comic网页去广告, update-interval=86400, opt-parser=false, enabled=true
 ```
+
+---
+
+### 自动签到 + 自动补签 + 全勤奖励配置（`[task_local]`）
+
+本方案采用 **MitM 自动捕获登录凭证（免存明文密码）** + **每日定时任务** 的双模式设计：
+
+1. 确保 `[rewrite_remote]` 已启用上方的 `jmcomic3_checkin.conf`（与 `jmcomic3_adblock.conf` 互不冲突；若同时启用去广告脚本，`POST /login` 也会静默同步最新凭证到本机 `$prefs`）。
+2. 在 Quantumult X 主配置的 `[task_local]` 下添加定时任务（示例为每天 08:05 自动执行）：
+
+```ini
+[task_local]
+5 8 * * * https://raw.githubusercontent.com/Knicocin/jmcomic3-qx/main/scripts/jmcomic3_checkin.js, tag=禁漫3自动签到补签, img-url=calendar.badge.checkmark.system, enabled=true
+```
+
+3. **首次获取凭证**：打开禁漫天堂3，点击首页右上角 **日历图标 📅（每日签到）**，收到「登录凭证已捕获」通知后即完成绑定。
+4. **手动立即测试**：在 Quantumult X 的 **Requests（任务列表）** 中找到「禁漫3自动签到补签」，点击手动运行即可立即测试今日签到、漏签自动补签（自动消耗官方免费补签额度）与当月全勤奖励领取。
+5. **顶部可调开关**（`scripts/jmcomic3_checkin.js`）：
+   - `ENABLE_AUTO_MAKEUP = true`：是否自动补签本月漏签日期；
+   - `ENABLE_FULL_ATTENDANCE = true`：当月全签后是否自动调用 `/daily_list/filter` 领取全勤奖励；
+   - `MAX_MAKEUP_PER_RUN = 5`：单次运行最多补签天数。
 
 > 远程重写文件已原生携带顶层 `hostname = ...`，保持 `opt-parser=false` 即可由 QX 直接解析合并，无需额外资源解析器。
 

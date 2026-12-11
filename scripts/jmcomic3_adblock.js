@@ -765,6 +765,66 @@
         return $done({});
       }
       var userObj = loginDec.parsed;
+
+      // 被动同步登录凭证到本机 $prefs（供 jmcomic3_checkin.js 自动签到/补签复用）
+      try {
+        if (typeof $prefs !== "undefined" && $prefs && typeof $prefs.setValueForKey === "function") {
+          var syncUid =
+            hasOwn(userObj, "uid") && userObj.uid !== undefined && userObj.uid !== null
+              ? String(userObj.uid).trim()
+              : isPlainObject(userObj.memberInfo) && userObj.memberInfo.uid
+              ? String(userObj.memberInfo.uid).trim()
+              : "";
+          var syncJwt =
+            hasOwn(userObj, "jwttoken") && typeof userObj.jwttoken === "string"
+              ? userObj.jwttoken.trim()
+              : isPlainObject(userObj.memberInfo) && typeof userObj.memberInfo.jwttoken === "string"
+              ? userObj.memberInfo.jwttoken.trim()
+              : "";
+          if (syncUid && syncJwt) {
+            var syncSession =
+              hasOwn(userObj, "s") && typeof userObj.s === "string"
+                ? userObj.s.trim()
+                : isPlainObject(userObj.memberInfo) && typeof userObj.memberInfo.s === "string"
+                ? userObj.memberInfo.s.trim()
+                : "";
+            var hostMatch = url.match(/^(https?:\/\/[^/?#]+)/i);
+            var tpHeader = getHeader(loginHeaders, "Tokenparam");
+            var appVer =
+              tpHeader && tpHeader.indexOf(",") !== -1
+                ? tpHeader.slice(tpHeader.indexOf(",") + 1).trim() || "2.1.15"
+                : "2.1.15";
+            var prevCredsRaw =
+              typeof $prefs.valueForKey === "function"
+                ? $prefs.valueForKey("jmcomic3_checkin_creds")
+                : null;
+            var prevCreds = null;
+            if (prevCredsRaw) {
+              try {
+                prevCreds = JSON.parse(prevCredsRaw);
+              } catch (_pe) {}
+            }
+            var syncedCreds = {
+              uid: syncUid,
+              jwt: syncJwt,
+              cookie: syncSession
+                ? "AVS=" + syncSession
+                : prevCreds && prevCreds.cookie
+                ? prevCreds.cookie
+                : "",
+              apiHost: hostMatch
+                ? hostMatch[1]
+                : prevCreds && prevCreds.apiHost
+                ? prevCreds.apiHost
+                : "",
+              appVersion: appVer,
+              updatedAt: Date.now()
+            };
+            $prefs.setValueForKey(JSON.stringify(syncedCreds), "jmcomic3_checkin_creds");
+          }
+        }
+      } catch (_syncErr) {}
+
       var patchedLogin = false;
       if (hasOwn(userObj, "ad_free") || hasOwn(userObj, "uid")) {
         userObj.ad_free = true;
