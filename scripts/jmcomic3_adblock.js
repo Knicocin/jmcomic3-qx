@@ -4,6 +4,9 @@
  * 特性：
  * - 单文件自包含、零外部依赖，完全兼容 Quantumult X JavaScriptCore 环境
  *   （不依赖 atob/btoa/TextEncoder/TextDecoder/window/Buffer/require/crypto）。
+ * - 同时支持 script-echo-response（/ad_content_all、/advertise_all 直出，绕开
+ *   256KB 响应体上限并动态回显 CORS Origin）与 script-response-body（/advertise、
+ *   /ad_content、/login 解密改写重加密）。
  * - 路由精确处理：
  *   1. /ad_content_all  : 直出固定密钥预加密密文（对应明文 {}），零加解密开销。
  *   2. /advertise_all   : 直出完整防御版预加密密文（保留 stype/link/img 空结构，
@@ -13,8 +16,8 @@
  *                         降级置空 obj.data = ""。
  *   4. /login (可选)    : 解密成功且存在 ad_free / memberInfo.ad_free / uid 时
  *                         覆写 ad_free = true 并按原检测种子重加密回写。
- *   5. /setting (可选)  : 解密成功且包含 ad_cache_version 时做幂等微调，触发前端
- *                         清理 localStorage 中的历史广告缓存。
+ *   5. /setting         : 不修改（保留官方 img_host、app_shunts 与纯数字字符串
+ *                         ad_cache_version，避免影响图床加载或缓存版本校验）。
  * - 严格入口守卫与异常兜底：非 200、空体、超过 256KB、非 JSON 或任何异常均原样
  *   返回 $done({})，每条执行路径严格调用且仅调用一次 $done()。
  */
@@ -24,7 +27,6 @@
 
   // ===================== 可配置开关 =====================
   var ENABLE_AD_FREE_PATCH = true; // /login 响应覆写 ad_free = true
-  var ENABLE_CACHE_BUST = true;    // /setting 响应幂等微调 ad_cache_version 触发清缓存
 
   // ===================== 常量定义 =====================
   var MAX_BODY_SIZE = 256 * 1024; // QX script-response-body 安全上限 (256 KB)
@@ -41,29 +43,6 @@
     "CsnyuBk2q9yX3/NDU9zLkYkEt3DJ7fvNNJM221fpSn8MJCOZcFlQkRmMCQ1Vhvbz" +
     "sHZJyG+9xKHEpbEXq4xXX3nfoRrHluFEQ4uUo62rY0bV8D1qUhReMG5bgVFbn4g5" +
     "vS8ogxLJ2F0+XyvNbny9tf0y9BvXPLVqL99+fMSs5gxs/p+PQ32MwiXpoSJkq+Jg";
-
-  var CACHE_BUST_SUFFIX = "-qx";
-  var CACHE_BUST_NUM_OFFSET = 90000000000; // 远高于 Unix 秒级时间戳 (1.7e9)，且远低于 MAX_SAFE_INTEGER
-
-  // ===================== 入口守卫 =====================
-  if (typeof $response === "undefined" || !$response) {
-    return $done({});
-  }
-  if (
-    typeof $response.statusCode !== "undefined" &&
-    $response.statusCode !== null &&
-    Number($response.statusCode) !== 200
-  ) {
-    return $done({});
-  }
-  var rawBody = $response.body;
-  if (
-    typeof rawBody !== "string" ||
-    rawBody.length === 0 ||
-    rawBody.length > MAX_BODY_SIZE
-  ) {
-    return $done({});
-  }
 
   // ===================== 基础工具函数 =====================
   function hasOwn(obj, key) {
@@ -106,6 +85,94 @@
     var commaIdx = tp.indexOf(",");
     var ts = (commaIdx === -1 ? tp : tp.slice(0, commaIdx)).trim();
     return ts;
+  }
+
+  function buildCorsHeaders(reqHeaders, isPreflight) {
+    var origin = getHeader(reqHeaders, "Origin");
+    var out = {
+      "Cache-Control": "no-store"
+    };
+    if (!isPreflight) {
+      out["Content-Type"] = "application/json; charset=utf-8";
+    }
+    if (origin) {
+      out["Access-Control-Allow-Origin"] = origin;
+      out["Access-Control-Allow-Credentials"] = "true";
+      out["Vary"] = "Origin";
+    } else {
+      out["Access-Control-Allow-Origin"] = "*";
+    }
+    if (isPreflight) {
+      var reqAllowHeaders = getHeader(reqHeaders, "Access-Control-Request-Headers");
+      out["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+      out["Access-Control-Allow-Headers"] =
+        reqAllowHeaders || "Token, Tokenparam, Authorization, Content-Type, Cookie";
+      out["Access-Control-Max-Age"] = "86400";
+    }
+    return out;
+  }
+
+  // ===================== script-echo-response 快速通道 =====================
+  // 当以 script-echo-response 触发时，不存在 $response；直接构造带 CORS 头的安全空载荷，
+  // 避免下载 165KB+ 广告包并彻底绕开 QX script-response-body 的 256KB 解压上限。
+  if (typeof $response === "undefined" || !$response) {
+    try {
+      var echoUrl =
+        typeof $request !== "undefined" && $request && $request.url ? $request.url : "";
+      var echoPath = extractPathname(echoUrl);
+      var echoHeaders =
+        typeof $request !== "undefined" && $request ? $request.headers : null;
+      var echoMethod =
+        typeof $request !== "undefined" && $request && $request.method
+          ? String($request.method).toUpperCase()
+          : "GET";
+
+      if (echoMethod === "OPTIONS") {
+        return $done({
+          status: "HTTP/1.1 204 No Content",
+          headers: buildCorsHeaders(echoHeaders, true),
+          body: ""
+        });
+      }
+      if (/\/ad_content_all\/?$/i.test(echoPath)) {
+        return $done({
+          status: "HTTP/1.1 200 OK",
+          headers: buildCorsHeaders(echoHeaders, false),
+          body: JSON.stringify({ code: 200, data: STATIC_AD_CONTENT_ALL_DATA })
+        });
+      }
+      if (/\/advertise_all\/?$/i.test(echoPath)) {
+        return $done({
+          status: "HTTP/1.1 200 OK",
+          headers: buildCorsHeaders(echoHeaders, false),
+          body: JSON.stringify({ code: 200, data: STATIC_ADVERTISE_ALL_DATA })
+        });
+      }
+      return $done({});
+    } catch (echoErr) {
+      console.log(
+        "[JMComic3-AdBlock] echo skip on error: " +
+          (echoErr && echoErr.message ? echoErr.message : String(echoErr))
+      );
+      return $done({});
+    }
+  }
+
+  // ===================== script-response-body 入口守卫 =====================
+  if (
+    typeof $response.statusCode !== "undefined" &&
+    $response.statusCode !== null &&
+    Number($response.statusCode) !== 200
+  ) {
+    return $done({});
+  }
+  var rawBody = $response.body;
+  if (
+    typeof rawBody !== "string" ||
+    rawBody.length === 0 ||
+    rawBody.length > MAX_BODY_SIZE
+  ) {
+    return $done({});
   }
 
   // ===================== 纯 JS UTF-8 编解码 =====================
@@ -711,50 +778,6 @@
         return $done({});
       }
       obj.data = encryptWithSeed(userObj, loginTs, loginDec.seed);
-      return $done({ body: JSON.stringify(obj) });
-    }
-
-    // 5. /setting : 可选幂等微调 ad_cache_version，帮助清理旧 localStorage 广告缓存
-    if (/\/setting\/?$/i.test(pathname)) {
-      if (!ENABLE_CACHE_BUST) {
-        return $done({});
-      }
-      var settingHeaders = typeof $request !== "undefined" && $request ? $request.headers : null;
-      var settingTs = extractTimestamp(settingHeaders);
-      if (!settingTs || typeof obj.data !== "string" || obj.data.length === 0) {
-        return $done({});
-      }
-      var settingDec = tryDecryptJsonWithSeeds(obj.data, settingTs);
-      if (
-        !settingDec ||
-        !isPlainObject(settingDec.parsed) ||
-        !hasOwn(settingDec.parsed, "ad_cache_version")
-      ) {
-        return $done({});
-      }
-      var settingObj = settingDec.parsed;
-      var curVer = settingObj.ad_cache_version;
-      var changedVer = false;
-
-      if (typeof curVer === "string") {
-        if (
-          curVer.length < CACHE_BUST_SUFFIX.length ||
-          curVer.slice(-CACHE_BUST_SUFFIX.length) !== CACHE_BUST_SUFFIX
-        ) {
-          settingObj.ad_cache_version = curVer + CACHE_BUST_SUFFIX;
-          changedVer = true;
-        }
-      } else if (typeof curVer === "number" && isFinite(curVer)) {
-        if (curVer < CACHE_BUST_NUM_OFFSET) {
-          settingObj.ad_cache_version = curVer + CACHE_BUST_NUM_OFFSET;
-          changedVer = true;
-        }
-      }
-
-      if (!changedVer) {
-        return $done({});
-      }
-      obj.data = encryptWithSeed(settingObj, settingTs, settingDec.seed);
       return $done({ body: JSON.stringify(obj) });
     }
 
