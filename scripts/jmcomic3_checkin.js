@@ -24,7 +24,9 @@
   var ENABLE_AUTO_MAKEUP = true;      // 是否自动补签本月漏签日期（使用官方补签额度）
   var ENABLE_FULL_ATTENDANCE = true;  // 当月全签后是否自动领取全勤奖励
   var MAX_MAKEUP_PER_RUN = 5;         // 单次定时运行最多补签天数
-  var FETCH_TIMEOUT_MS = 12000;       // 单次 HTTP 请求超时（毫秒）
+  var FETCH_TIMEOUT_MS = 6500;        // 单次 HTTP 请求超时（毫秒，快速跳过死节点防止 QX 任务总超时）
+  var HTTP_5XX_MAX_ATTEMPTS = 6;      // 单线路遇 HTTP 500/502/503/504 源站抖动时的快速重试次数
+  var HTTP_5XX_RETRY_DELAY_MS = 400;  // 5xx 重试固定间隔（毫秒，6 次总等待仅 ~2s）
 
   // ===================== 常量定义 =====================
   var PREFS_CREDS_KEY = "jmcomic3_checkin_creds";
@@ -36,13 +38,15 @@
   var TOS_DOMAIN_SECRET = "diosfjckwpqpdfjkvnqQjsik";
   var TOS_DOMAIN_URLS = [
     "https://rup4a04-c02.tos-cn-hongkong.bytepluses.com/newsvr-2025.txt",
-    "https://rup4a04-c01.tos-ap-southeast-1.bytepluses.com/newsvr-2025.txt"
+    "https://rup4a04-c01.tos-ap-southeast-1.bytepluses.com/newsvr-2025.txt",
+    "https://rup4a04-c03.tos-cn-beijing.bytepluses.com.cn/newsvr-2025.txt"
   ];
+  // 优先响应快的 Cloudflare 存活线路，官方已弃用的線路5 (cdnutc.me) 置底兜底
   var DEFAULT_API_HOSTS = [
-    "https://www.cdngwc.net",
     "https://www.cdnutc.cc",
     "https://www.cdnutc.club",
     "https://www.cdngwc.club",
+    "https://www.cdngwc.net",
     "https://www.cdnutc.me"
   ];
   var DEFAULT_APP_VERSION = "2.1.15";
@@ -125,13 +129,40 @@
   }
 
   function normalizeHost(host) {
-    if (typeof host !== "string") return "";
-    var h = host.trim();
-    if (!h) return "";
-    if (!/^https?:\/\//i.test(h)) {
-      h = "https://" + h;
+    var raw = host;
+    if (Array.isArray(raw)) {
+      raw = raw.length > 0 ? raw[0] : "";
+    } else if (isPlainObject(raw)) {
+      raw = raw.host || raw.domain || raw.url || "";
     }
-    return h.replace(/\/+$/, "");
+    if (typeof raw !== "string") return "";
+    // 剥离 newsvr-2025.txt jm3_Server 二元数组转字符串或手工配置遗留的 ",線路1" 标签与路径后缀
+    var h = raw.split(",")[0].split(";")[0].trim();
+    if (!h) return "";
+    var proto = "https://";
+    if (/^http:\/\//i.test(h)) {
+      proto = "http://";
+      h = h.slice(7);
+    } else if (/^https:\/\//i.test(h)) {
+      h = h.slice(8);
+    }
+    var slashIdx = h.search(/[/?#\s]/);
+    if (slashIdx !== -1) {
+      h = h.slice(0, slashIdx);
+    }
+    if (!/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?$/i.test(h)) {
+      return "";
+    }
+    return proto + h.toLowerCase();
+  }
+
+  function delayMs(ms) {
+    if (typeof setTimeout === "function" && ms > 0) {
+      return new Promise(function (resolve) {
+        setTimeout(resolve, ms);
+      });
+    }
+    return Promise.resolve();
   }
 
   function pad2(n) {
@@ -709,6 +740,43 @@
     );
   }
 
+  function isTransient5xx(res) {
+    if (!res || res.ok || res.authError) return false;
+    var st = Number(res.status || 0);
+    if (st >= 500 && st <= 599) return true;
+    // 偶发空包 / 非 JSON 错误页（Cloudflare/Nginx HTML 网关页）也视为源站瞬时抖动
+    if (st === 200 && (res.reason === "空响应体" || res.reason === "非 JSON 响应")) return true;
+    return false;
+  }
+
+  function fetchApiWithRetry(method, host, pathAndQuery, body, creds, maxAttempts) {
+    var limit = maxAttempts && maxAttempts > 0 ? maxAttempts : HTTP_5XX_MAX_ATTEMPTS;
+    var attempt = 0;
+
+    function runOnce() {
+      attempt++;
+      var ts = Math.floor(Date.now() / 1000);
+      var url = host + pathAndQuery;
+      return fetchApi(method, url, body, creds, ts).then(function (res) {
+        res.ts = ts;
+        res.attempts = attempt;
+        if (res.ok || res.authError) {
+          return res;
+        }
+        if (attempt < limit && isTransient5xx(res)) {
+          log(
+            "transient " + res.reason + " on " + host + pathAndQuery.split("?")[0] +
+            " (retry " + attempt + "/" + (limit - 1) + ")"
+          );
+          return delayMs(HTTP_5XX_RETRY_DELAY_MS).then(runOnce);
+        }
+        return res;
+      });
+    }
+
+    return runOnce();
+  }
+
   function discoverHostsFromTos() {
     var keyHex = md5Hex(TOS_DOMAIN_SECRET);
     var idx = 0;
@@ -718,7 +786,7 @@
         return Promise.resolve([]);
       }
       var u = TOS_DOMAIN_URLS[idx++];
-      return $task.fetch({ url: u, method: "GET", timeout: 8000 }).then(
+      return $task.fetch({ url: u, method: "GET", timeout: 6000 }).then(
         function (resp) {
           if (!resp || Number(resp.statusCode) < 200 || Number(resp.statusCode) >= 300 || !resp.body) {
             return nextUrl();
@@ -728,14 +796,37 @@
           try {
             var parsed = JSON.parse(plain.trim());
             var out = [];
-            var lists = [parsed.jm3_Server, parsed.Server];
-            for (var li = 0; li < lists.length; li++) {
-              if (Array.isArray(lists[li])) {
-                for (var j = 0; j < lists[li].length; j++) {
-                  var nh = normalizeHost(String(lists[li][j] || ""));
-                  if (nh && out.indexOf(nh) === -1) out.push(nh);
+            var deprioritized = [];
+
+            // jm3_Server 格式为 [["www.cdnutc.club", "線路1"], ...]；对齐官方前端将 "線路5" 置底
+            if (Array.isArray(parsed.jm3_Server)) {
+              for (var k = 0; k < parsed.jm3_Server.length; k++) {
+                var entry = parsed.jm3_Server[k];
+                var label = Array.isArray(entry) && entry.length > 1 ? String(entry[1] || "") : "";
+                var nhJm3 = normalizeHost(entry);
+                if (!nhJm3) continue;
+                if (label === "線路5") {
+                  if (deprioritized.indexOf(nhJm3) === -1) deprioritized.push(nhJm3);
+                } else if (out.indexOf(nhJm3) === -1) {
+                  out.push(nhJm3);
                 }
               }
+            }
+
+            var otherLists = [parsed.Server, parsed.Setting];
+            for (var li = 0; li < otherLists.length; li++) {
+              if (Array.isArray(otherLists[li])) {
+                for (var j = 0; j < otherLists[li].length; j++) {
+                  var nh = normalizeHost(otherLists[li][j]);
+                  if (nh && out.indexOf(nh) === -1 && deprioritized.indexOf(nh) === -1) {
+                    out.push(nh);
+                  }
+                }
+              }
+            }
+
+            for (var d = 0; d < deprioritized.length; d++) {
+              if (out.indexOf(deprioritized[d]) === -1) out.push(deprioritized[d]);
             }
             return out.length > 0 ? out : nextUrl();
           } catch (_e) {
@@ -753,6 +844,7 @@
 
   function fetchDailyPanelWithFailover(creds) {
     var tried = {};
+    var responsive5xxHosts = [];
     var queue = [];
     if (creds.apiHost) {
       var nh0 = normalizeHost(creds.apiHost);
@@ -765,11 +857,12 @@
 
     var sawAuthError = false;
     var lastReason = "";
+    var dailyPath = "/daily?user_id=" + encodeURIComponent(creds.uid) + "&lang=TW";
 
-    function tryList(hosts) {
+    function tryList(hosts, allowRevisit, attemptsPerHost) {
       var pos = 0;
       function step() {
-        while (pos < hosts.length && tried[hosts[pos]]) {
+        while (pos < hosts.length && !allowRevisit && tried[hosts[pos]]) {
           pos++;
         }
         if (pos >= hosts.length) {
@@ -777,13 +870,14 @@
         }
         var host = hosts[pos++];
         tried[host] = true;
-        var ts = Math.floor(Date.now() / 1000);
-        var url = host + "/daily?user_id=" + encodeURIComponent(creds.uid) + "&lang=TW";
-        return fetchApi("GET", url, null, creds, ts).then(function (res) {
+        return fetchApiWithRetry("GET", host, dailyPath, null, creds, attemptsPerHost).then(function (res) {
           if (res.ok && isPlainObject(res.data)) {
-            return { host: host, ts: ts, panel: res.data };
+            return { host: host, ts: res.ts, panel: res.data };
           }
           if (res.authError) sawAuthError = true;
+          if (isTransient5xx(res) && responsive5xxHosts.indexOf(host) === -1) {
+            responsive5xxHosts.push(host);
+          }
           lastReason = host + " (" + res.reason + ")";
           log("daily failed on " + lastReason);
           return step();
@@ -792,17 +886,27 @@
       return step();
     }
 
-    return tryList(queue).then(function (found) {
+    return tryList(queue, false, HTTP_5XX_MAX_ATTEMPTS).then(function (found) {
       if (found) return found;
       if (sawAuthError) {
         return { authError: true, reason: lastReason };
       }
       return discoverHostsFromTos().then(function (discovered) {
-        if (!discovered || discovered.length === 0) {
-          return { authError: false, reason: lastReason || "全部线路不可用" };
-        }
-        return tryList(discovered).then(function (found2) {
-          return found2 || { authError: sawAuthError, reason: lastReason || "全部线路不可用" };
+        var nextAttempt = (!discovered || discovered.length === 0)
+          ? Promise.resolve(null)
+          : tryList(discovered, false, HTTP_5XX_MAX_ATTEMPTS);
+        return nextAttempt.then(function (found2) {
+          if (found2) return found2;
+          if (sawAuthError || responsive5xxHosts.length === 0) {
+            return { authError: sawAuthError, reason: lastReason || "全部线路不可用" };
+          }
+          // 二次兜底：若存在能快速返回 5xx 的存活网关（如源站 PHP 进程池高负载抖动），停顿 1.2s 后再做一轮快刷
+          log("re-trying " + responsive5xxHosts.length + " responsive 5xx host(s) after cooldown...");
+          return delayMs(1200).then(function () {
+            return tryList(responsive5xxHosts, true, 3).then(function (found3) {
+              return found3 || { authError: sawAuthError, reason: lastReason || "全部线路不可用" };
+            });
+          });
         });
       });
     });
@@ -972,20 +1076,24 @@
         subtitleParts.push("缺少 daily_id");
         pToday = Promise.resolve();
       } else {
-        var tsToday = Math.floor(Date.now() / 1000);
         var bodyToday =
           "user_id=" + encodeURIComponent(creds.uid) +
           "&daily_id=" + encodeURIComponent(dailyId);
-        pToday = fetchApi("POST", host + "/daily_chk?lang=TW", bodyToday, creds, tsToday).then(
+        pToday = fetchApiWithRetry("POST", host, "/daily_chk?lang=TW", bodyToday, creds, HTTP_5XX_MAX_ATTEMPTS).then(
           function (r) {
             if (r.ok) {
               var msg = extractMsg(r.data);
-              lines.push("今日(" + now.dateStr + ")：" + (msg || "签到成功"));
-              if (isSuccessMsg(msg) || isAlreadySignedMsg(msg)) {
-                if (todayCell) todayCell.state = 1;
-                subtitleParts.push(isAlreadySignedMsg(msg) ? "今日已签" : "签到成功");
+              if (!msg && Array.isArray(r.data) && r.data.length === 0) {
+                lines.push("今日(" + now.dateStr + ")：服务端返回空数组（登录凭证可能已失效，请打开禁漫3点一次日历图标刷新）");
+                subtitleParts.push("凭证待刷新");
               } else {
-                subtitleParts.push("签到返回提示");
+                lines.push("今日(" + now.dateStr + ")：" + (msg || "已提交签到请求"));
+                if (isSuccessMsg(msg) || isAlreadySignedMsg(msg)) {
+                  if (todayCell) todayCell.state = 1;
+                  subtitleParts.push(isAlreadySignedMsg(msg) ? "今日已签" : "签到成功");
+                } else {
+                  subtitleParts.push("签到返回提示");
+                }
               }
             } else {
               lines.push("今日(" + now.dateStr + ")：签到失败（" + r.reason + "）");
@@ -1034,13 +1142,12 @@
           }
           var targetCell = missedCells[mkIdx++];
           var dateStr = now.year + "-" + pad2(now.month) + "-" + pad2(targetCell.day);
-          var tsMk = Math.floor(Date.now() / 1000);
           var bodyMk =
             "user_id=" + encodeURIComponent(creds.uid) +
             "&daily_id=" + encodeURIComponent(dailyId) +
             "&date=" + encodeURIComponent(dateStr);
 
-          return fetchApi("POST", host + "/daily_chk?lang=TW", bodyMk, creds, tsMk).then(
+          return fetchApiWithRetry("POST", host, "/daily_chk?lang=TW", bodyMk, creds, HTTP_5XX_MAX_ATTEMPTS).then(
             function (r) {
               if (!r.ok) {
                 mkDetails.push(dateStr + " 失败(" + r.reason + ")");
@@ -1088,7 +1195,7 @@
 
       // 步骤 3：当月全签后自动领取全勤奖励
       var pBonus = pMakeup.then(function () {
-        if (!ENABLE_FULL_ATTENDANCE || cells.length === 0) return;
+        if (!ENABLE_FULL_ATTENDANCE || cells.length < now.daysInMonth) return;
         var allSigned = true;
         for (var k = 0; k < cells.length; k++) {
           if (cells[k].state !== 1) {
@@ -1101,9 +1208,8 @@
           lines.push("全勤：本月全勤奖励已领取");
           return;
         }
-        var tsBonus = Math.floor(Date.now() / 1000);
         var bodyBonus = "data=" + encodeURIComponent(String(now.month));
-        return fetchApi("POST", host + "/daily_list/filter?lang=TW", bodyBonus, creds, tsBonus).then(
+        return fetchApiWithRetry("POST", host, "/daily_list/filter?lang=TW", bodyBonus, creds, HTTP_5XX_MAX_ATTEMPTS).then(
           function (r) {
             if (r.ok) {
               var msg = extractMsg(r.data);
